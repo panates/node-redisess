@@ -12,14 +12,14 @@ workflows:
           filters:
             branches:
               only:
-                - master
+                - main
                 - dev
       - test:
           version: '20.5'
           filters:
             branches:
               only:
-                - master
+                - main
                 - dev
 
 jobs:
