@@ -79,7 +79,7 @@
     "url": "https://github.com/panates/node-redisess.git"
   },
   "engines": {
-    "node": ">=16.0"
+    "node": ">=22"
   },
   "files": [
     "cjs/",
