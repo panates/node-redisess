@@ -370,7 +370,7 @@ Write session to redis server.
   
 ## Change log
 
-To see changelog click [here](https://github.com/panates/node-redisess/commits/master)
+To see changelog click [here](https://github.com/panates/node-redisess/commits/main)
 
   
 ### License
