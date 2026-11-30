@@ -69,14 +69,17 @@
   "module": "./esm/index.js",
   "types": "./types/index.d.ts",
   "contributors": [
-    "Eray Hanoglu <e.hanoglu@panates.com>"
+    "Eray Hanoglu <e.hanoglu@panates.com>",
+    "Ilker Gurelli <i.gurelli@panates.com>",
+    "Onur Tokel <o.tokel@panates.com>",
+    "Bircan Yuruk <b.yuruk@panates.com>"
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/panates/redisess.git"
+    "url": "https://github.com/panates/node-redisess.git"
   },
   "engines": {
-    "node": ">=16.0"
+    "node": ">=22"
   },
   "files": [
     "cjs/",
