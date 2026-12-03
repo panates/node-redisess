@@ -1,6 +1,5 @@
 import crypto from 'crypto';
-import Redis, { Cluster } from 'ioredis';
-import promisify from 'putil-promisify';
+import type { Cluster, Redis } from 'ioredis';
 import { Backend } from './backend.js';
 import { Session } from './session.js';
 
@@ -33,10 +32,8 @@ export class SessionManager {
    * @param {Array<String>} [props.additionalFields]
    */
   constructor(client: Redis | Cluster, props: SessionManager.Options = {}) {
+    // Backend checks the client
     this._backend = new Backend(client, props);
-    if (!(client && typeof client.hmset === 'function')) {
-      throw new TypeError('You must provide redis instance');
-    }
     this._additionalFields = [...(props.additionalFields || [])];
     client.once('close', () => this.quit());
   }
@@ -45,11 +42,11 @@ export class SessionManager {
     return this._additionalFields;
   }
 
-  get namespace(): string | undefined {
+  get namespace(): string {
     return this._backend.ns;
   }
 
-  get ttl(): number | undefined {
+  get ttl(): number {
     return this._backend.ttl;
   }
 
@@ -60,15 +57,10 @@ export class SessionManager {
    */
   async count(secs: number = 0): Promise<number> {
     const client = await this._backend.getClient();
-    secs = Number(secs);
-    const prefix = this._backend.ns;
-    const resp = await promisify.fromCallback(cb =>
-      client.zcount(
-        prefix + ':ACTIVITY',
-        secs ? Math.floor(this._backend.now() - secs) : '-inf',
-        '+inf',
-        cb,
-      ),
+    const resp = await client.zcount(
+      this._key('ACTIVITY'),
+      this._since(secs),
+      '+inf',
     );
     return Number(resp);
   }
@@ -83,10 +75,9 @@ export class SessionManager {
   async countForUser(userId: string, secs: number = 0): Promise<number> {
     if (!userId) throw new TypeError('You must provide userId');
     const client = await this._backend.getClient();
-    secs = Number(secs);
     const resp = await client.zcount(
-      this._backend.ns + ':user_' + userId,
-      secs ? Math.floor(this._backend.now() - secs) : '-inf',
+      this._key('user_' + userId),
+      this._since(secs),
       '+inf',
     );
     return Number(resp);
@@ -148,16 +139,12 @@ export class SessionManager {
    * @param {number} [secs]
    * @return {Promise<Array<String>>}
    */
-  async getAllSessions(secs?: number): Promise<string[]> {
+  async getAllSessions(secs: number = 0): Promise<string[]> {
     const client = await this._backend.getClient();
-    secs = secs || Number.MAX_SAFE_INTEGER;
-    return await promisify.fromCallback(cb =>
-      client.zrevrangebyscore(
-        this._backend.ns + ':ACTIVITY',
-        '+inf',
-        secs ? Math.floor(this._backend.now() - secs) : '-inf',
-        cb,
-      ),
+    return client.zrevrangebyscore(
+      this._key('ACTIVITY'),
+      '+inf',
+      this._since(secs),
     );
   }
 
@@ -169,14 +156,10 @@ export class SessionManager {
    */
   async getAllUsers(secs: number = 0): Promise<string[]> {
     const client = await this._backend.getClient();
-    secs = Number(secs);
-    return await promisify.fromCallback(cb =>
-      client.zrevrangebyscore(
-        this._backend.ns + ':USERS',
-        '+inf',
-        secs ? Math.floor(this._backend.now() - secs) : '-inf',
-        cb,
-      ),
+    return client.zrevrangebyscore(
+      this._key('USERS'),
+      '+inf',
+      this._since(secs),
     );
   }
 
@@ -190,19 +173,15 @@ export class SessionManager {
   async getUserSessions(userId: string, n: number = 0): Promise<string[]> {
     if (!userId) throw new TypeError('You must provide userId');
     const client = await this._backend.getClient();
-    n = Number(n);
-    return await promisify.fromCallback(cb =>
-      client.zrevrangebyscore(
-        this._backend.ns + ':user_' + userId,
-        '+inf',
-        n ? Math.floor(this._backend.now() - n) : '-inf',
-        cb,
-      ),
+    return client.zrevrangebyscore(
+      this._key('user_' + userId),
+      '+inf',
+      this._since(n),
     );
   }
 
   /**
-   * Retrieves oldest session of user
+   * Retrieves the oldest session of user that has not expired
    *
    * @param {string} userId
    * @param {boolean} [noUpdate=false]
@@ -214,27 +193,25 @@ export class SessionManager {
   ): Promise<ResultSession | undefined> {
     if (!userId) throw new TypeError('You must provide userId');
     const client = await this._backend.getClient();
-    const sessionId = await promisify.fromCallback(cb =>
-      client.zrevrange(this._backend.ns + ':user_' + userId, -1, -1, cb),
-    );
-    if (sessionId && sessionId.length) {
-      return await this.get(sessionId[0], noUpdate);
+    // Oldest first; expired sessions that are not wiped yet are skipped
+    const ids = await client.zrange(this._key('user_' + userId), 0, -1);
+    for (const sessionId of ids) {
+      const session = await this.get(sessionId, noUpdate);
+      if (session) return session;
     }
   }
 
   /**
-   * Returns true if sessionId exists, false otherwise,
+   * Returns true if sessionId exists and has not expired, false otherwise
    *
    * @param {string} sessionId
-   * @return {Promise<Boolean>}
+   * @return {Promise<boolean>}
    */
-  async exists(sessionId: string): Promise<Boolean> {
+  async exists(sessionId: string): Promise<boolean> {
     if (!sessionId) throw new TypeError('You must provide sessionId');
-    const client = await this._backend.getClient();
-    const resp = await promisify.fromCallback(cb =>
-      client.exists(this._backend.ns + ':sess_' + sessionId, cb),
-    );
-    return !!Number(resp);
+    const session = new Session(this._backend, { sessionId });
+    await session.read();
+    return session.valid;
   }
 
   /**
@@ -245,8 +222,8 @@ export class SessionManager {
    */
   async kill(sessionId: string): Promise<void> {
     if (!sessionId) throw new TypeError('You must provide sessionId');
-    const session = await this.get(sessionId, true);
-    if (session) return await session.kill();
+    // The script reads the user id from the session itself
+    await new Session(this._backend, { sessionId }).kill();
   }
 
   /**
@@ -257,10 +234,13 @@ export class SessionManager {
    */
   async killUser(userId: string): Promise<void> {
     if (!userId) throw new TypeError('You must provide userId');
-    const sessions = await this.getUserSessions(userId);
-    for (const sid of sessions) {
-      await this.kill(sid);
-    }
+    const backend = this._backend;
+    const client = await backend.getClient();
+    await backend.killUserScript.execute(
+      client,
+      [backend.routingKey],
+      [backend.keyPrefix, userId],
+    );
   }
 
   /**
@@ -270,7 +250,25 @@ export class SessionManager {
    */
   async killAll(): Promise<void> {
     const client = await this._backend.getClient();
-    await this._backend.killAllScript.execute(client, this._backend.ns + ':*');
+    // SCAN instead of KEYS, so Redis is not blocked; in a Cluster every master is scanned
+    const nodes: Redis[] = (client as Cluster).isCluster
+      ? (client as Cluster).nodes('master')
+      : [client as Redis];
+    const pattern = escapeGlob(this._backend.keyPrefix) + ':*';
+    for (const node of nodes) {
+      let cursor = '0';
+      do {
+        const [next, keys] = await node.scan(
+          cursor,
+          'MATCH',
+          pattern,
+          'COUNT',
+          1000,
+        );
+        cursor = next;
+        if (keys.length) await node.unlink(...keys);
+      } while (cursor !== '0');
+    }
   }
 
   async now(): Promise<number> {
@@ -287,8 +285,23 @@ export class SessionManager {
     this._backend.quit();
   }
 
-  async wipe(): Promise<void> {
+  /**
+   * Removes expired sessions now and returns how many were removed
+   *
+   * @return {Promise<number>}
+   */
+  async wipe(): Promise<number> {
     return this._backend.wipe();
+  }
+
+  private _key(name: string): string {
+    return this._backend.keyPrefix + ':' + name;
+  }
+
+  /** The lowest lastAccess score for "active within the last secs seconds". */
+  private _since(secs?: number): number | string {
+    secs = Number(secs) || 0;
+    return secs > 0 ? Math.floor(this._backend.now() - secs) : '-inf';
   }
 
   // noinspection JSMethodCanBeStatic
@@ -300,4 +313,8 @@ export class SessionManager {
   private _createSessionId(): string {
     return crypto.randomBytes(16).toString('hex');
   }
+}
+
+function escapeGlob(s: string): string {
+  return s.replace(/[*?[\]\\]/g, '\\$&');
 }
