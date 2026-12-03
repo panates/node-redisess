@@ -1,51 +1,30 @@
-import { Cluster, Redis } from 'ioredis';
-import promisify from 'putil-promisify';
+import crypto from 'crypto';
+import type { Cluster, Redis } from 'ioredis';
 
+/**
+ * A Lua script run with EVALSHA. The SHA1 digest is computed locally, so the script is sent to
+ * Redis only when the server does not have it cached yet (NOSCRIPT), and then with EVAL, which
+ * also caches it on the node that ran it.
+ */
 export class RedisScript {
-  private readonly _src: string;
-  private readonly _keys: string[];
-  private _sha: string;
+  readonly source: string;
+  readonly sha: string;
 
-  constructor(src: string, keys?: string[]) {
-    this._src = src;
-    this._sha = '';
-    this._keys = keys || [];
+  constructor(source: string) {
+    this.source = source;
+    this.sha = crypto.createHash('sha1').update(source).digest('hex');
   }
 
-  async execute(client: Redis | Cluster, ...args): Promise<boolean> {
-    if (!this._sha) await this._loadScript(client);
+  async execute(
+    client: Redis | Cluster,
+    keys: string[],
+    args: (string | number)[],
+  ): Promise<any> {
     try {
-      return await this._execute(client, ...args);
-    } catch (err) {
-      /* istanbul ignore next */
-      if (!String(err).includes('NOSCRIPT')) throw err;
-      // Retry
-      this._sha = '';
-      return await this._execute(client, ...args);
+      return await client.evalsha(this.sha, keys.length, ...keys, ...args);
+    } catch (err: any) {
+      if (!String(err?.message ?? err).includes('NOSCRIPT')) throw err;
+      return await client.eval(this.source, keys.length, ...keys, ...args);
     }
-  }
-
-  private async _execute(client: Redis | Cluster, ...args): Promise<boolean> {
-    await this._loadScript(client);
-    const prms = [...this._keys];
-    const m = Math.max(this._keys.length, args.length);
-    for (let i = 0; i < m; i++) {
-      prms.push(this._keys[i] == null ? 'key' + (i + 1) : '' + this._keys[i]);
-    }
-    for (let i = 0; i < m; i++) {
-      prms.push(args[i] == null ? '' : args[i]);
-    }
-    return !!(await promisify.fromCallback(cb =>
-      client.evalsha(this._sha, m, ...prms, cb),
-    ));
-  }
-
-  private async _loadScript(client: Redis | Cluster): Promise<void> {
-    const resp = await promisify.fromCallback(cb =>
-      client.script('LOAD', this._src, cb),
-    );
-    /* istanbul ignore next */
-    if (!resp) throw new Error('Unable to load redis script in to redis cache');
-    this._sha = resp;
   }
 }

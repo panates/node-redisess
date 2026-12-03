@@ -1,12 +1,11 @@
 import './_support/env.js';
 import Redis from 'ioredis';
-import promisify from 'putil-promisify';
 import { Session, SessionManager } from '../src/index.js';
 
 describe('SessionManager', () => {
   let client: Redis;
   let sm: any;
-  const sessionIds = [];
+  const sessionIds: string[] = [];
   let _now: number;
 
   beforeAll(done => {
@@ -27,7 +26,7 @@ describe('SessionManager', () => {
       additionalFields: ['peerIp', 'userAgent'],
     });
     await sm.killAll();
-    await promisify.fromCallback(cb => client.script('FLUSH', cb));
+    await client.script('FLUSH');
   });
 
   afterAll(() => client.disconnect());
@@ -179,22 +178,29 @@ describe('SessionManager', () => {
     expect(Object.keys(sessions).length).toEqual(3);
   });
 
-  it('should getOldestUserSession() return oldest session of user without updating idle time', async () => {
+  // user1 has sessions i = 0, 1, 2 and 6; i = 6 has expired, so i = 2 is the oldest valid one
+  it('should getOldestUserSession() return oldest valid session of user without updating idle time', async () => {
     const session = await sm.getOldestUserSession('user1', true);
     expect(session).toBeDefined();
-    expect(session.sessionId).toBeDefined();
+    expect(session.sessionId).toStrictEqual(sessionIds[2]);
     expect(session.userId).toEqual('user1');
-    expect(session.peerIp).toEqual('192.168.0.5');
-    expect(session.idle).toEqual(70);
+    expect(session.peerIp).toEqual('192.168.0.9');
+    expect(session.idle).toBeGreaterThanOrEqual(30);
+    expect(session.idle).toBeLessThan(40);
   });
 
-  it('should getOldestUserSession() return oldest session of user', async () => {
+  it('should getOldestUserSession() return oldest valid session of user', async () => {
     const session = await sm.getOldestUserSession('user1');
     expect(session).toBeDefined();
-    expect(session.sessionId).toBeDefined();
-    expect(session.userId).toEqual('user1');
-    expect(session.peerIp).toEqual('192.168.0.5');
+    expect(session.sessionId).toStrictEqual(sessionIds[2]);
+    expect(session.peerIp).toEqual('192.168.0.9');
     expect(session.idle).toEqual(0);
+  });
+
+  it('should get() not return an expired session', async () => {
+    expect(await sm.get(sessionIds[6])).toBeUndefined();
+    expect(await sm.get(sessionIds[6], true)).toBeUndefined();
+    expect(await sm.exists(sessionIds[6])).toStrictEqual(false);
   });
 
   it('should getAllUsers() return all user ids', async () => {
@@ -242,13 +248,13 @@ describe('SessionManager', () => {
   });
 
   it('should set values to session', async () => {
-    const sess = await sm.get(sessionIds[sessionIds.length - 1]);
+    const sess = await sm.get(sessionIds[0]);
     const r = await sess.set('val1', 123);
     expect(r).toStrictEqual(1);
   });
 
   it('should set map of values to session', async () => {
-    const session = await sm.get(sessionIds[sessionIds.length - 1]);
+    const session = await sm.get(sessionIds[0]);
     const r = await session.set({
       val2: '234',
       val3: 'abc',
@@ -260,13 +266,13 @@ describe('SessionManager', () => {
   });
 
   it('should get values from session', async () => {
-    const session = await sm.get(sessionIds[sessionIds.length - 1]);
+    const session = await sm.get(sessionIds[0]);
     const v = await session.get('val1');
     expect(v).toStrictEqual(123);
   });
 
   it('should get array of values from session', async () => {
-    const session = await sm.get(sessionIds[sessionIds.length - 1]);
+    const session = await sm.get(sessionIds[0]);
     const v = await session.get([
       'val1',
       'val2',
@@ -286,7 +292,7 @@ describe('SessionManager', () => {
   });
 
   it('should get map of values from session', async () => {
-    const session = await sm.get(sessionIds[sessionIds.length - 1]);
+    const session = await sm.get(sessionIds[0]);
     const v = await session.get({ val2: 0, val3: 0, val4: 0 });
     expect(v).toEqual({
       val2: '234',
@@ -304,20 +310,30 @@ describe('SessionManager', () => {
     expect(sess).not.toBeDefined();
   });
 
+  it('should kill() remove the user once its last session is gone', async () => {
+    // user5 had a single session, the one killed above
+    expect(await sm.getAllUsers()).not.toContain('user5');
+  });
+
   it('should killUser() remove all sessions of the user', async () => {
     const ids = await sm.getUserSessions('user4');
-    const sessionId = ids[0];
-    let b = await sm.exists(sessionId);
-    expect(b).toBeTruthy();
+    expect(ids.length).toStrictEqual(1);
     await sm.killUser('user4');
-    b = await sm.exists(sessionId);
-    expect(b).not.toBeTruthy();
+    expect(await client.exists('smtest:sess_' + ids[0])).toStrictEqual(0);
+    expect(await sm.getUserSessions('user4')).toEqual([]);
+    expect(await sm.getAllUsers()).not.toContain('user4');
   });
 
   it('should wipe expired sessions', async () => {
-    await sm.wipe();
-    const c = await sm.count();
-    expect(c).toStrictEqual(6);
+    // Expired and not killed: i = 4, 5, 6 and 8
+    expect(await sm.wipe()).toStrictEqual(4);
+    expect(await sm.count()).toStrictEqual(5);
+    // user3 had only expired sessions
+    expect((await sm.getAllUsers()).sort()).toEqual([
+      'user1',
+      'user2',
+      'user7',
+    ]);
   });
 
   it('should killAll() remove all sessions of the user', async () => {

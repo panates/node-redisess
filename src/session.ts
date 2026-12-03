@@ -1,4 +1,3 @@
-import promisify from 'putil-promisify';
 import util from 'util';
 import zlib from 'zlib';
 import { Backend } from './backend.js';
@@ -93,8 +92,14 @@ export class Session {
     return this._expires ? this._expires - this._backend.now() : 0;
   }
 
+  /**
+   * True when the session exists and has not expired.
+   *
+   * @return {boolean}
+   */
   get valid(): boolean {
-    return !!(this._sessionId && this._userId && this._lastAccess);
+    if (!(this._sessionId && this._userId && this._lastAccess)) return false;
+    return !this._expires || this._expires > this._backend.now();
   }
 
   /**
@@ -113,16 +118,14 @@ export class Session {
    */
   async read(): Promise<void> {
     const backend = this._backend;
-    const sessKey = backend.ns + ':sess_' + this.sessionId;
+    const sessKey = backend.keyPrefix + ':sess_' + this.sessionId;
     const client = await backend.getClient();
     const args = ['us', 'la', 'ex', 'ttl'];
     /* istanbul ignore else */
     if (backend.additionalFields) {
       for (const key of backend.additionalFields.keys()) args.push('f' + key);
     }
-    const resp = await promisify.fromCallback(cb =>
-      client.hmget(sessKey, ...args, cb),
-    );
+    const resp = await client.hmget(sessKey, ...args);
     this._userId = resp[0] || '';
     this._lastAccess = Number(resp[1]) || 0;
     this._expires = Number(resp[2]) || 0;
@@ -130,7 +133,7 @@ export class Session {
     /* istanbul ignore else */
     if (backend.additionalFields) {
       for (const [i, f] of backend.additionalFields.entries()) {
-        this[f] = resp[4 + i];
+        this[f] = resp[4 + i] ?? '';
       }
     }
   }
@@ -143,9 +146,11 @@ export class Session {
    */
   async get(key: any): Promise<any> {
     const backend = this._backend;
-    const sessKey = backend.ns + ':sess_' + this.sessionId;
-    const fromTyped = async v => {
-      let x = v.substring(1);
+    const sessKey = backend.keyPrefix + ':sess_' + this.sessionId;
+    // A field that was never set reads as undefined
+    const fromTyped = async (v: string | null) => {
+      if (v == null) return undefined;
+      let x: any = v.substring(1);
       switch (v[0]) {
         case 'b':
           x = Buffer.from(x, 'base64');
@@ -155,6 +160,12 @@ export class Session {
           break;
         case 'n':
           x = Number(x);
+          break;
+        case 'l':
+          x = x === '1';
+          break;
+        case 'u':
+          x = undefined;
           break;
         case 'o':
           x = JSON.parse((await unzip(Buffer.from(x, 'base64'))).toString());
@@ -167,25 +178,25 @@ export class Session {
     const client = await backend.getClient();
 
     // Prepare keys to query
-    let keys;
-    if (Array.isArray(key)) {
-      keys = key.slice();
-      for (const [i, k] of keys.entries()) keys[i] = '$' + k;
-    } else if (typeof key === 'object') {
-      keys = Object.keys(key);
-      for (const [i, k] of keys.entries()) keys[i] = '$' + k;
-    } else keys = ['$' + key];
+    const isMap =
+      key !== null && typeof key === 'object' && !Array.isArray(key);
+    const names: string[] = Array.isArray(key)
+      ? key.map(String)
+      : isMap
+        ? Object.keys(key)
+        : [String(key)];
+    if (!names.length) return Array.isArray(key) ? [] : key;
+    const keys = names.map(k => '$' + k);
 
     // Query values for keys
-    const resp = await promisify.fromCallback(cb =>
-      client.hmget(sessKey, keys, cb),
-    );
+    const raw = await client.hmget(sessKey, ...keys);
 
     // Do type conversion
-    for (const [i, v] of resp.entries()) resp[i] = await fromTyped(v);
+    const resp: any[] = [];
+    for (const v of raw) resp.push(await fromTyped(v));
 
     if (Array.isArray(key)) return resp;
-    if (typeof key === 'object') {
+    if (isMap) {
       for (const [i, k] of keys.entries()) {
         key[k.substring(1)] = resp[i];
       }
@@ -195,7 +206,8 @@ export class Session {
   }
 
   /**
-   * Stores user data to session
+   * Stores user data to session. Returns the number of values written, 0 when the session no
+   * longer exists.
    *
    * @param {Object} values
    * @return {Promise<number>}
@@ -211,20 +223,18 @@ export class Session {
   async set(key: string, value: any): Promise<number>;
   async set(arg0, arg1?): Promise<number> {
     const backend = this._backend;
-    const sessKey = backend.ns + ':sess_' + this.sessionId;
     const client = await backend.getClient();
     const values =
-      typeof arg0 === 'object'
+      arg0 !== null && typeof arg0 === 'object'
         ? this._prepareUserData(arg0)
         : this._prepareUserData('' + arg0, arg1);
-    const resp = await promisify.fromCallback(cb =>
-      client.hmset(sessKey, values, cb),
+    if (!values.length) return 0;
+    const resp = await backend.setScript.execute(
+      client,
+      [backend.routingKey],
+      [backend.keyPrefix, this.sessionId, ...values],
     );
-    /* istanbul ignore next */
-    if (!String(resp).includes('OK')) {
-      throw new Error('Redis write operation failed');
-    }
-    return Math.floor(values.length / 2);
+    return Number(resp);
   }
 
   /**
@@ -236,16 +246,11 @@ export class Session {
     const backend = this._backend;
     const client = await backend.getClient();
     const { sessionId, userId } = this;
-    const resp = await backend.killScript.execute(
+    await backend.killScript.execute(
       client,
-      backend.ns,
-      sessionId,
-      userId,
+      [backend.routingKey],
+      [backend.keyPrefix, sessionId, userId],
     );
-    /* istanbul ignore next */
-    if (!resp) {
-      throw new Error('Unable to store session due to an unknown error');
-    }
   }
 
   /**
@@ -260,13 +265,27 @@ export class Session {
     this._expires = this._ttl ? this._lastAccess + this._ttl : 0;
 
     const { sessionId, userId, lastAccess, expires, ttl } = this;
-    const args = [backend.ns, lastAccess, userId, sessionId, expires, ttl];
+    const args: (string | number)[] = [
+      backend.keyPrefix,
+      lastAccess,
+      userId,
+      sessionId,
+      expires,
+      ttl,
+    ];
     /* istanbul ignore else */
     if (backend.additionalFields) {
-      for (const f of backend.additionalFields) args.push(this[f] || null);
+      // Additional fields are stored as strings; 0, false and '' are kept
+      for (const f of backend.additionalFields) {
+        args.push(this[f] == null ? '' : String(this[f]));
+      }
     }
 
-    const resp = await backend.writeScript.execute(client, ...args);
+    const resp = await backend.writeScript.execute(
+      client,
+      [backend.routingKey],
+      args,
+    );
     /* istanbul ignore next */
     if (!resp) {
       throw new Error('Unable to store session due to an unknown error');
@@ -280,13 +299,15 @@ export class Session {
       if (v instanceof Buffer) return 'b' + v.toString('base64');
       if (v instanceof Date) return 'd' + v.toISOString();
       if (typeof v === 'number') return 'n' + String(v);
+      if (typeof v === 'boolean') return v ? 'l1' : 'l0';
+      if (v === undefined) return 'u';
       if (typeof v === 'object') {
         return 'o' + zlib.deflateSync(JSON.stringify(v)).toString('base64');
       }
       return 's' + String(v);
     };
     let values: string[] = [];
-    if (typeof arg0 === 'object') {
+    if (arg0 !== null && typeof arg0 === 'object') {
       for (const k of Object.keys(arg0)) {
         values.push('$' + k);
         values.push(makeTyped(arg0[k]));
