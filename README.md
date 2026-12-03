@@ -8,10 +8,11 @@ High performant advanced Redis session manager for NodeJS.
 
 ## Installation
 
-Redisess requires "ioredis" library to work. 
-It has been tested for [redis](https://www.npmjs.com/package/redis), 
-[node-redis](https://www.npmjs.com/package/node-redis) and
-[ioredis](https://www.npmjs.com/package/ioredis) client libraries.
+Redisess works with an [ioredis](https://www.npmjs.com/package/ioredis) client, a single
+server (`Redis`) or a Redis Cluster (`Cluster`). It needs Redis 4.0 or later.
+
+In a Cluster, all keys of a namespace are stored under one hash tag (`{namespace}:...`), so they
+are in the same slot and on the same node.
 
 ```bash
 $ npm install ioredis redisess --save
@@ -41,7 +42,7 @@ app.get('/login', async function (req, res) {
   const pass = req.query.password;
   //...Login application logic here
   
-  const session = await sm.create(userName, {
+  const session = await manager.create(userName, {
       ttl: 240, // You can overwrite ttl value per session
       groupId: 111 // You can store additional values
   }); 
@@ -49,12 +50,12 @@ app.get('/login', async function (req, res) {
 });
 
 app.get('/killSession/:sessionid', async function (req, res) {
-  await sm.kill(req.params.sessionid); 
+  await manager.kill(req.params.sessionid); 
   res.send('Session ' + req.params.sessionid + ' is closed');
 });
 
 app.get('/killUser/:userId', async function (req, res) {
-  await sm.killUser(req.params.userId); 
+  await manager.killUser(req.params.userId); 
   res.send('All sessions for user "' + req.params.userId +'" are closed.');
 })
  
@@ -163,22 +164,22 @@ Retrieves session ids of single user which were active within the last n seconds
 ---
 #### prototype.getOldestUserSession()
 
-Retrieves oldest session of user
+Retrieves the oldest session of user that has not expired
 
-`getOldestUserSession(userId: string, noUpdate: boolean = false): Promise<Session>`
+`getOldestUserSession(userId: string, noUpdate: boolean = false): Promise<Session | undefined>`
 
 ##### Parameters
 
 - userId: Id of the user
 - noUpdate: Update state of the session
-- *Return value :* Returns new created session.
+- *Return value :* Returns the session, or undefined when the user has no valid session.
 
 ---
 #### prototype.exists()
 
-Returns true if sessionId exists, false otherwise
+Returns true if sessionId exists and has not expired, false otherwise
 
-`exists(sessionId: string): Promise<Boolean>`
+`exists(sessionId: string): Promise<boolean>`
 
 ##### Parameters
 
@@ -212,7 +213,8 @@ Kills single session
 ---
 #### prototype.killAll()
 
- Kills all sessions for application
+ Kills all sessions for application. It deletes every key of the namespace, found with SCAN
+ (on every master node in a Cluster).
 
  `killAll(): Promise<void>`
 
@@ -244,6 +246,20 @@ Stops wipe timer
 
 - No parameter value
 - *Return value :* No return value.
+
+---
+#### prototype.wipe()
+
+Removes expired sessions now. Expired sessions are also removed by a timer every `wipeInterval`
+milliseconds (default 1000); when several processes share a namespace, only one of them wipes per
+interval.
+
+`wipe(): Promise<number>`
+
+##### Parameters
+
+- No parameter value
+- *Return value :* Number of sessions removed.
 
 ---
 ## Session
@@ -293,7 +309,7 @@ Returns duration that session be expired.
 ---
 #### prototype.valid
 
-Returns validation of session and user with last access control.
+Returns true when the session exists and has not expired.
 
 `valid(): boolean`
 
@@ -307,7 +323,8 @@ Returns idle duration in seconds.
 ---
 #### prototype.[additionalField]
 
-Returns any additional field value
+Returns any additional field value. Additional fields are stored as strings: `0` reads back as
+`'0'`, and an unset field reads back as `''`.
 
 ---
 #### prototype.read()
@@ -326,12 +343,14 @@ Retrieves user data from session.
  ##### Parameters
 
 - key: string | Array<String> | Object<String,*>
-- *Return value :* No return value.
+- *Return value :* The value, an array of values, or the given object filled with the values.
+  A key that was never set reads as `undefined`.
 
 ---
 #### prototype.set()
 
-Stores user data to session
+Stores user data to session. Strings, numbers, booleans, `Date`, `Buffer`, `null`, `undefined`
+and JSON objects keep their type.
 
 `set(key, value): Promise<number>`
 
@@ -339,7 +358,8 @@ Stores user data to session
 
 - key: string | Object
 - value: *
-- *Return value :* Length of values.
+- *Return value :* Number of values written; 0 when the session no longer exists (it is not
+  created again).
 
 ---
 #### prototype.kill()
@@ -359,7 +379,7 @@ Write session to redis server.
 
 ## Node Compatibility
 
-  - node >= 8.x
+  - node >= 22
   
 ## Change log
 
