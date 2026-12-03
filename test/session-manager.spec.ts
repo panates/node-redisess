@@ -1,4 +1,5 @@
 import './_support/env.js';
+import { expect } from 'expect';
 import Redis from 'ioredis';
 import { Session, SessionManager } from '../src/index.js';
 
@@ -8,7 +9,7 @@ describe('SessionManager', () => {
   const sessionIds: string[] = [];
   let _now: number;
 
-  beforeAll(done => {
+  before(done => {
     client = new Redis();
     const callDone = e => {
       client.removeListener('ready', done);
@@ -19,7 +20,7 @@ describe('SessionManager', () => {
     client.once('error', callDone);
   });
 
-  beforeAll(async () => {
+  before(async () => {
     sm = new SessionManager(client, {
       namespace: 'smtest',
       wipeInterval: 60000,
@@ -29,7 +30,7 @@ describe('SessionManager', () => {
     await client.script('FLUSH');
   });
 
-  afterAll(() => client.disconnect());
+  after(() => client.disconnect());
 
   it('should constructor validate arguments', () => {
     // @ts-ignore

@@ -1,6 +1,8 @@
 import './_support/env.js';
+import { expect } from 'expect';
 import Redis from 'ioredis';
 import { SessionManager } from '../src/index.js';
+import { spyOn } from './_support/spy.js';
 
 describe('SessionManager edge cases', () => {
   let client: Redis;
@@ -25,12 +27,12 @@ describe('SessionManager edge cases', () => {
     backend.now = () => now + secs;
   }
 
-  beforeAll(async () => {
+  before(async () => {
     client = new Redis();
     await client.ping();
   });
 
-  afterAll(async () => {
+  after(async () => {
     for (const sm of managers) {
       delete (sm as any)._backend.now;
       await sm.killAll();
@@ -44,7 +46,7 @@ describe('SessionManager edge cases', () => {
     const offset = 1000;
     const localSecs = Date.now() / 1000;
     const sec = Math.floor(localSecs + offset);
-    jest.spyOn(other, 'time').mockResolvedValue([String(sec), '0'] as any);
+    spyOn(other, 'time', async () => [String(sec), '0']);
     const sm = new SessionManager(other, { namespace: 'smfix_time' });
     try {
       await sm.count();
@@ -68,16 +70,16 @@ describe('SessionManager edge cases', () => {
 
   it('should run scripts with EVALSHA and not load them on every call', async () => {
     const sm = createManager();
-    const script = jest.spyOn(client, 'script');
-    const evalsha = jest.spyOn(client, 'evalsha');
+    const script = spyOn(client, 'script');
+    const evalsha = spyOn(client, 'evalsha');
     try {
       const session = await sm.create('u1');
       for (let i = 0; i < 5; i++) await session.write();
-      expect(script).not.toHaveBeenCalled();
-      expect(evalsha).toHaveBeenCalledTimes(6);
+      expect(script.calls.length).toStrictEqual(0);
+      expect(evalsha.calls.length).toStrictEqual(6);
     } finally {
-      script.mockRestore();
-      evalsha.mockRestore();
+      script.restore();
+      evalsha.restore();
     }
   });
 

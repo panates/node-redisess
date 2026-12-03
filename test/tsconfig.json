@@ -2,9 +2,12 @@
   "extends": "../tsconfig-base.json",
   "include": ["**/*.ts"],
   "compilerOptions": {
+    "types": ["node", "mocha"],
+    "paths": {
+      "redisess": ["../src/index.js"]
+    },
     "strictNullChecks": false,
     "strict": false,
-    "noEmit": true,
-    "sourceMap": true
+    "noEmit": true
   }
 }
