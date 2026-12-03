@@ -1,9 +1,10 @@
 {
-  "extends": ["./tsconfig-base.json", "@panates/tsconfig/build.json"],
+  "extends": "./tsconfig-build.json",
   "compilerOptions": {
-    "declaration": false,
+    "module": "CommonJS",
     "outDir": "build/cjs",
-    "module": "CommonJS"
-  },
-  "include": ["src"]
+    "tsBuildInfoFile": "tsconfig-build-cjs.tsbuildinfo",
+    // tslib is not a dependency of the package, so the helpers are inlined
+    "importHelpers": false
+  }
 }
