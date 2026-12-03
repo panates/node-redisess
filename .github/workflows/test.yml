@@ -1,0 +1,70 @@
+name: Test
+on:
+  # release.yml runs the tests before a release
+  workflow_call:
+
+  # Can be run manually
+  workflow_dispatch:
+
+  # Every push but to main, which gets its tests from release.yml
+  push:
+    branches-ignore:
+      - main
+
+# This workflow only reads the repository
+permissions:
+  contents: read
+
+# Only one run per branch at a time
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # A push whose commit message says no-test skips the tests
+    if: >
+      github.event_name != 'push' ||
+      !contains(github.event.head_commit.message, 'no-test')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The tests connect to a Redis server on localhost:6379
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      # Checks the repository out, installs what the lockfile pins and puts rman on the PATH
+      - name: Setup Environment
+        uses: panates/gh-setup-node@v2
+        with:
+          node-version: '24'
+          rman-version: '2'
+          install: 'ci'
+
+      - name: Run linter test
+        run: rman lint
+
+      - name: Run circular dependency test
+        run: rman check
+
+      - name: Check formatting and the test types
+        run: |
+          rman format --check
+          pnpm exec tsc -p test/tsconfig.json --noEmit
+
+      - name: Run unit tests
+        run: pnpm run citest
+
+      # release.yml sends this report to Coveralls under the release commit on main
+      - name: Keep the coverage report for the release
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: coverage/lcov.info
